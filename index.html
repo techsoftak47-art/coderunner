@@ -1,0 +1,160 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Code runner</title></head>
+<body style="font-family:sans-serif;font-size:12px;color:#666">
+Code runner (runs C++ and Java in your browser). This page is used by the practice site and has nothing to see.
+<script>
+/* Messages from the practice site:
+   {type:'warmup', lang}                         start loading a compiler in the background
+   {type:'run', id, lang, code, cases, limits}   compile + run all test cases
+   Replies: {type:'ready'} {type:'progress', id, text, pct} {type:'result', id, result} */
+var BASE = new URL('./engine/', location.href).href;
+var LIMIT_MS = {cpp: 3000, java: 6000};
+var engines = {cpp: null, java: null};     /* promises that resolve to a ready worker */
+var progressCb = {cpp: null, java: null};
+var busy = false;
+
+function post(m) { try { parent.postMessage(m, '*'); } catch (e) {} }
+function norm(s) { return String(s == null ? '' : s).replace(/\r/g, '').split('\n').map(function (l) { return l.replace(/\s+$/, ''); }).join('\n').replace(/\n+$/, ''); }
+
+function startCpp() {
+  if (engines.cpp) return engines.cpp;
+  engines.cpp = new Promise(function (resolve, reject) {
+    var w = new Worker(BASE + 'cpp-worker.js', {type: 'module'});
+    w.onmessage = function (e) {
+      var d = e.data;
+      if (d.type === 'progress' && progressCb.cpp) progressCb.cpp('Downloading C++ compiler (first time only)\u2026 ' + d.pct + '%', d.pct);
+      else if (d.type === 'inited') resolve(w);
+      else if (d.type === 'fatal') { engines.cpp = null; reject(new Error(d.error)); }
+    };
+    w.onerror = function (e) { engines.cpp = null; reject(new Error('C++ engine failed to start: ' + (e.message || 'unknown error'))); };
+    w.postMessage({cmd: 'init', base: BASE});
+  });
+  return engines.cpp;
+}
+function startJava() {
+  if (engines.java) return engines.java;
+  engines.java = new Promise(function (resolve, reject) {
+    var w = new Worker(BASE + 'java/worker-java.js');
+    w.onmessage = function (e) {
+      var d = e.data;
+      if (d.type === 'initialized') resolve(w);
+      else if (d.type === 'init-error') { engines.java = null; reject(new Error(d.error)); }
+    };
+    w.onerror = function (e) { engines.java = null; reject(new Error('Java engine failed to start: ' + (e.message || 'unknown error'))); };
+    w.postMessage({cmd: 'init', baseUrl: BASE + 'java/teavm/', persistFiles: false});
+  });
+  return engines.java;
+}
+
+function mkCase(ok, status, c, i, got, time, err) {
+  var r = {ok: ok, status: status, time: time ? (time / 1000).toFixed(2) : undefined};
+  if (!ok && err) r.err = String(err).slice(0, 300);
+  if (i < 2) { r.input = c.input; r.expected = c.output; r.got = String(got == null ? '' : got).slice(0, 500); }
+  return r;
+}
+function judgeOne(c, i, out, exit, stderr, ms, trap) {
+  if (exit !== 0 || trap) return mkCase(false, 'Runtime Error', c, i, out, ms, stderr);
+  var ok = norm(out) === norm(c.output);
+  return mkCase(ok, ok ? 'Accepted' : 'Wrong Answer', c, i, out, ms);
+}
+
+async function runCpp(d, say) {
+  say('Starting C++ compiler\u2026', 0);
+  var cw = await startCpp();
+  say('Compiling\u2026');
+  var comp = await new Promise(function (res) {
+    var h = function (e) {
+      if (e.data.id !== d.id) return;
+      if (e.data.type === 'compiled' || e.data.type === 'compile-error' || e.data.type === 'fatal') { cw.removeEventListener('message', h); res(e.data); }
+    };
+    cw.addEventListener('message', h);
+    cw.postMessage({cmd: 'compile', id: d.id, code: d.code});
+  });
+  if (comp.type === 'fatal') throw new Error(comp.error);
+  if (comp.type === 'compile-error') return {compileError: comp.error.slice(0, 3000), total: d.cases.length, passed: 0};
+  var mod = await WebAssembly.compile(comp.wasm);
+  var out = {total: d.cases.length, passed: 0, cases: []}, skipped = false;
+  for (var i = 0; i < d.cases.length; i++) {
+    if (skipped) { out.cases.push({ok: false, status: 'Skipped'}); continue; }
+    say('Running test case ' + (i + 1) + ' of ' + d.cases.length + '\u2026');
+    var r = await runWasm(mod, d.cases[i].input, LIMIT_MS.cpp);
+    var c;
+    if (r.tle) { c = mkCase(false, 'Time Limit Exceeded', d.cases[i], i, '', 0); skipped = true; }
+    else c = judgeOne(d.cases[i], i, r.stdout, r.exit, r.stderr, r.ms, r.trap);
+    if (c.ok) out.passed++;
+    out.cases.push(c);
+  }
+  return out;
+}
+function runWasm(mod, stdin, limit) {
+  return new Promise(function (res) {
+    var w = new Worker(BASE + 'run-worker.js'), done = false;
+    var t = setTimeout(function () { if (!done) { done = true; w.terminate(); res({tle: true}); } }, limit);
+    w.onmessage = function (e) { if (done) return; done = true; clearTimeout(t); w.terminate(); res(e.data); };
+    w.onerror = function (e) { if (done) return; done = true; clearTimeout(t); w.terminate(); res({stdout: '', stderr: String(e.message || 'worker error'), exit: 1, trap: true, ms: 0}); };
+    w.postMessage({module: mod, stdin: stdin});
+  });
+}
+
+async function runJava(d, say) {
+  say('Starting Java compiler\u2026', 0);
+  var jw = await startJava();
+  say('Compiling Java (takes a few seconds)\u2026');
+  var n = d.cases.length, out = {total: n, passed: 0, cases: []}, got = 0, phase = 'compile';
+  return await new Promise(function (resolve) {
+    var timer = null, finished = false;
+    var finish = function (v) { if (finished) return; finished = true; clearTimeout(timer); jw.onmessage = null; resolve(v); };
+    var arm = function (ms) {
+      clearTimeout(timer);
+      timer = setTimeout(function () {
+        /* stuck: kill the Java engine (it restarts on the next run) */
+        jw.terminate(); engines.java = null;
+        if (phase === 'compile') return finish({compileError: 'Compilation took too long. Try again.', total: n, passed: 0});
+        out.cases[got] = mkCase(false, 'Time Limit Exceeded', d.cases[got], got, '', 0);
+        for (var k = got + 1; k < n; k++) out.cases[k] = {ok: false, status: 'Skipped'};
+        finish(out);
+      }, ms);
+    };
+    arm(90000);
+    jw.onmessage = function (e) {
+      var m = e.data;
+      if (m.type === 'compiled') { phase = 'run'; say('Running test case 1 of ' + n + '\u2026'); arm(LIMIT_MS.java + 3000); }
+      else if (m.type === 'case') {
+        phase = 'run';
+        var i = m.index, r = judgeOne(d.cases[i], i, m.stdout, m.error ? 1 : 0, m.stderr, m.runMs, !!m.error);
+        if (r.ok) out.passed++;
+        out.cases[i] = r; got = i + 1;
+        say('Running test case ' + Math.min(got + 1, n) + ' of ' + n + '\u2026');
+        arm(got >= n ? 10000 : LIMIT_MS.java);
+      } else if (m.type === 'result') {
+        if (!m.multi) finish({compileError: String(m.stderr || m.error || 'Compilation failed').slice(0, 3000), total: n, passed: 0});
+        else finish(out);
+      }
+    };
+    jw.postMessage({cmd: 'run', source: d.code, input: d.cases.map(function (c) { return c.input; }), mainClass: 'Main', platform: 'posix'});
+  });
+}
+
+window.addEventListener('message', async function (e) {
+  var d = e.data || {};
+  if (d.type === 'warmup') {
+    progressCb[d.lang] = null;
+    (d.lang === 'java' ? startJava() : startCpp()).catch(function () {});
+    return;
+  }
+  if (d.type !== 'run') return;
+  if (busy) { post({type: 'result', id: d.id, result: {error: 'Another run is still in progress. Please wait.'}}); return; }
+  busy = true;
+  var say = function (t, pct) { post({type: 'progress', id: d.id, text: t, pct: pct}); };
+  progressCb[d.lang] = say;
+  try {
+    if (!window.WebAssembly) throw new Error('This browser does not support WebAssembly.');
+    var result = d.lang === 'java' ? await runJava(d, say) : await runCpp(d, say);
+    post({type: 'result', id: d.id, result: result});
+  } catch (err) {
+    post({type: 'result', id: d.id, result: {error: String((err && err.message) || err)}});
+  } finally { busy = false; progressCb[d.lang] = null; }
+});
+post({type: 'ready'});
+</script>
+</body></html>
