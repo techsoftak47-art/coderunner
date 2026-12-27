@@ -1,0 +1,51 @@
+{
+ "llvm-resources.tar": {
+  "parts": [
+   {
+    "name": "llvm-resources.tar.gz.part00",
+    "size": 4246570
+   }
+  ],
+  "type": "application/octet-stream"
+ },
+ "llvm.core.wasm": {
+  "parts": [
+   {
+    "name": "llvm.core.wasm.gz.part00",
+    "size": 18000000
+   },
+   {
+    "name": "llvm.core.wasm.gz.part01",
+    "size": 4500583
+   }
+  ],
+  "type": "application/wasm"
+ },
+ "llvm.core2.wasm": {
+  "parts": [
+   {
+    "name": "llvm.core2.wasm.gz.part00",
+    "size": 13556
+   }
+  ],
+  "type": "application/wasm"
+ },
+ "llvm.core3.wasm": {
+  "parts": [
+   {
+    "name": "llvm.core3.wasm.gz.part00",
+    "size": 1606
+   }
+  ],
+  "type": "application/wasm"
+ },
+ "llvm.core4.wasm": {
+  "parts": [
+   {
+    "name": "llvm.core4.wasm.gz.part00",
+    "size": 483
+   }
+  ],
+  "type": "application/wasm"
+ }
+}
